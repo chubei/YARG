@@ -18,11 +18,27 @@ namespace YARG.Gameplay.Visuals
         [SerializeField]
         private float _blackKeyOffset;
 
-        public float KeySpacing => _trackWidth / ProKeysPlayer.WHITE_KEY_VISIBLE_COUNT;
+        // All-keys mode lays out all 15 white keys across the highway width; normal mode the 10-key window.
+        public float KeySpacing
+        {
+            get
+            {
+                ProKeysAlignment.EnsureLoaded();
+                return ProKeysAlignment.Enabled
+                    ? _trackWidth / ProKeysPlayer.WHITE_KEY_COUNT
+                    : _trackWidth / ProKeysPlayer.WHITE_KEY_VISIBLE_COUNT;
+            }
+        }
+
+        // Key width relative to the normal 10-key authored width, so keys fill (not overlap) the
+        // tighter all-keys spacing. 1 in normal mode, 10/15 in all-keys mode. Derived from highway width.
+        public float WidthScale => KeySpacing * ProKeysPlayer.WHITE_KEY_VISIBLE_COUNT / _trackWidth;
 
         private TrackPlayer _player;
 
         private readonly List<Fret> _keys = new();
+        // Authored (prefab) scales of each key, captured so width scaling is absolute, not cumulative.
+        private readonly List<Vector3> _keyBaseScales = new();
 
         private static readonly int IndexId = Shader.PropertyToID("_Index");
 
@@ -94,6 +110,57 @@ namespace YARG.Gameplay.Visuals
 
                     whitePositionIndex++;
                 }
+            }
+
+            // Capture authored scales, then apply the derived key width for the current mode.
+            _keyBaseScales.Clear();
+            foreach (var key in _keys)
+            {
+                _keyBaseScales.Add(key.transform.localScale);
+            }
+            ApplyWidth();
+        }
+
+        // Reposition + re-width the already-spawned keys for the current mode. Used on a live toggle.
+        public void Relayout()
+        {
+            int whitePositionIndex = 0;
+            int blackPositionIndex = 0;
+
+            for (int i = 0; i < _keys.Count; i++)
+            {
+                int noteIndex = i % 12;
+
+                if (ProKeysUtilities.IsBlackKey(noteIndex))
+                {
+                    _keys[i].transform.localPosition = new Vector3(
+                        blackPositionIndex * KeySpacing + _blackKeyOffset, 0f, 0f);
+
+                    blackPositionIndex++;
+                    if (ProKeysUtilities.IsGapOnNextBlackKey(noteIndex))
+                    {
+                        blackPositionIndex++;
+                    }
+                }
+                else
+                {
+                    _keys[i].transform.localPosition = new Vector3(
+                        whitePositionIndex * KeySpacing + _whiteKeyOffset, 0f, 0f);
+
+                    whitePositionIndex++;
+                }
+            }
+
+            ApplyWidth();
+        }
+
+        private void ApplyWidth()
+        {
+            float widthScale = WidthScale;
+            for (int i = 0; i < _keys.Count; i++)
+            {
+                var s = _keyBaseScales[i];
+                _keys[i].transform.localScale = new Vector3(s.x * widthScale, s.y, s.z);
             }
         }
 

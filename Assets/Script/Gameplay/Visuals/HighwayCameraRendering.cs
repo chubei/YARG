@@ -57,6 +57,9 @@ namespace YARG.Gameplay.Visuals
         private readonly Matrix4x4[]       _camInvViewMatrices = new Matrix4x4[MAX_MATRICES];
         private readonly Matrix4x4[]       _camProjMatrices    = new Matrix4x4[MAX_MATRICES];
         private readonly float[]           _laneScales         = new float[MAX_MATRICES];
+        // Per-highway horizontal alignment (Pro Keys all-keys mode). Scale defaults to 1, offset to 0.
+        private readonly float[]           _hAlignScale        = new float[MAX_MATRICES];
+        private readonly float[]           _hAlignOffset       = new float[MAX_MATRICES];
 
         public static readonly int YargHighwaysNumberID = Shader.PropertyToID("_YargHighwaysN");
         public static readonly int YargHighwayCamViewMatricesID = Shader.PropertyToID("_YargCamViewMatrices");
@@ -71,6 +74,12 @@ namespace YARG.Gameplay.Visuals
             _gameManager = FindAnyObjectByType<GameManager>();
             _renderCamera = GetComponent<Camera>();
             _fadeCalcPass ??= new FadePass(this);
+
+            for (int i = 0; i < MAX_MATRICES; i++)
+            {
+                _hAlignScale[i] = 1f;
+                _hAlignOffset[i] = 0f;
+            }
 
             RecreateHighwayOutputTexture();
             Shader.SetGlobalInteger(YargHighwaysNumberID, 0);
@@ -376,6 +385,22 @@ namespace YARG.Gameplay.Visuals
             }
         }
 
+        /// <summary>
+        /// Sets a per-highway horizontal scale and clip-space offset, applied via the post-projection
+        /// matrix. Used by Pro Keys all-keys alignment to size/position the highway over a real keyboard.
+        /// </summary>
+        public void SetHighwayHorizontalAlign(int index, float scale, float offset)
+        {
+            if (index < 0 || index >= MAX_MATRICES)
+            {
+                return;
+            }
+
+            _hAlignScale[index] = scale;
+            _hAlignOffset[index] = offset;
+            UpdateCameraProjectionMatrices();
+        }
+
         public void UpdateCameraProjectionMatrices()
         {
             for (int i = 0; i < _cameras.Count; ++i)
@@ -384,7 +409,7 @@ namespace YARG.Gameplay.Visuals
                 _camViewMatrices[i] = camera.worldToCameraMatrix;
                 _camInvViewMatrices[i] = camera.cameraToWorldMatrix;
                 var projMatrix = GetModifiedProjectionMatrix(camera.projectionMatrix,
-                    i, _cameras.Count, _laneScales[i]);
+                    i, _cameras.Count, _laneScales[i], _hAlignScale[i], _hAlignOffset[i]);
                 _camProjMatrices[i] = GL.GetGPUProjectionMatrix(projMatrix, SystemInfo.graphicsUVStartsAtTop);
                 Shader.SetGlobalMatrixArray(YargHighwayCamProjMatricesID, _camProjMatrices);
             }
@@ -397,7 +422,8 @@ namespace YARG.Gameplay.Visuals
         /// <param name="index">The index of the highway [0, N-1]</param>
         /// <param name="highwayCount">Total number of highways (N)</param>
         /// <param name="highwayScale">Scale of each highway in NDC (e.g. 1.0 means full size)</param>
-        public static Matrix4x4 GetPostProjectionMatrix(int index, int highwayCount, float highwayScale)
+        public static Matrix4x4 GetPostProjectionMatrix(int index, int highwayCount, float highwayScale,
+            float hAlignScale = 1f, float hAlignOffset = 0f)
         {
             if (highwayCount < 1)
                 return Matrix4x4.identity;
@@ -413,9 +439,11 @@ namespace YARG.Gameplay.Visuals
             // Performs: clip.xy = clip.xy * scale + offset * clip.w
             Matrix4x4 postProj = Matrix4x4.identity;
 
-            postProj.m00 = highwayScale;
+            // hAlignScale/hAlignOffset let a single highway be widened/narrowed and slid horizontally
+            // (used by Pro Keys all-keys alignment). They only affect the horizontal axis.
+            postProj.m00 = highwayScale * hAlignScale;
             postProj.m11 = highwayScale;
-            postProj.m03 = offsetX;
+            postProj.m03 = offsetX + hAlignOffset;
             postProj.m13 = offsetY;
 
             return postProj;
@@ -424,9 +452,10 @@ namespace YARG.Gameplay.Visuals
         /// <summary>
         /// Generates the modified projection matrix (postProj * camProj).
         /// </summary>
-        public static Matrix4x4 GetModifiedProjectionMatrix(Matrix4x4 camProj, int index, int highwayCount, float highwayScale)
+        public static Matrix4x4 GetModifiedProjectionMatrix(Matrix4x4 camProj, int index, int highwayCount,
+            float highwayScale, float hAlignScale = 1f, float hAlignOffset = 0f)
         {
-            Matrix4x4 postProj = GetPostProjectionMatrix(index, highwayCount, highwayScale);
+            Matrix4x4 postProj = GetPostProjectionMatrix(index, highwayCount, highwayScale, hAlignScale, hAlignOffset);
             return postProj * camProj; // HLSL-style: mul(postProj, proj)
         }
 

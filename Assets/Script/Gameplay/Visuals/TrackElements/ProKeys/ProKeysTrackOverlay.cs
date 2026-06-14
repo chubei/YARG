@@ -30,9 +30,25 @@ namespace YARG.Gameplay.Visuals
         [SerializeField]
         private float _blackKeyOffset;
 
-        public float KeySpacing => _trackWidth / ProKeysPlayer.WHITE_KEY_VISIBLE_COUNT;
+        // Mirror KeysArray: all-keys mode lays out all 15 white keys, normal mode the 10-key window.
+        public float KeySpacing
+        {
+            get
+            {
+                ProKeysAlignment.EnsureLoaded();
+                return ProKeysAlignment.Enabled
+                    ? _trackWidth / ProKeysPlayer.WHITE_KEY_COUNT
+                    : _trackWidth / ProKeysPlayer.WHITE_KEY_VISIBLE_COUNT;
+            }
+        }
+
+        public float WidthScale => KeySpacing * ProKeysPlayer.WHITE_KEY_VISIBLE_COUNT / _trackWidth;
 
         private readonly List<GameObject> _highlights = new();
+        // White-key overlay quads, in white-key order, tracked so they can be re-laid-out live.
+        private readonly List<GameObject> _overlays = new();
+        private readonly List<Vector3> _highlightBaseScales = new();
+        private readonly List<Vector3> _overlayBaseScales = new();
 
         private static readonly int IsHighlight = Shader.PropertyToID("_IsHighlight");
         private static readonly int BaseMap     = Shader.PropertyToID("_BaseMap");
@@ -43,6 +59,7 @@ namespace YARG.Gameplay.Visuals
             int overlayPositionIndex = 0;
 
             _highlights.Clear();
+            _overlays.Clear();
             int whitePositionIndex = 0;
             int blackPositionIndex = 0;
 
@@ -73,6 +90,71 @@ namespace YARG.Gameplay.Visuals
                     SpawnOverlay(overlayPositionIndex, noteIndex, player, groupColor);
                     overlayPositionIndex++;
                 }
+            }
+
+            // Capture authored scales, then apply the derived width for the current mode.
+            _highlightBaseScales.Clear();
+            foreach (var h in _highlights)
+            {
+                _highlightBaseScales.Add(h.transform.localScale);
+            }
+            _overlayBaseScales.Clear();
+            foreach (var o in _overlays)
+            {
+                _overlayBaseScales.Add(o.transform.localScale);
+            }
+            ApplyWidth();
+        }
+
+        // Reposition + re-width the highlights and overlay quads for the current mode. Used on a live toggle.
+        public void Relayout()
+        {
+            int whitePositionIndex = 0;
+            int blackPositionIndex = 0;
+            int overlayIndex = 0;
+
+            for (int i = 0; i < ProKeysPlayer.TOTAL_KEY_COUNT; i++)
+            {
+                int noteIndex = i % 12;
+
+                if (ProKeysUtilities.IsBlackKey(noteIndex))
+                {
+                    _highlights[i].transform.localPosition = _highlights[i].transform.localPosition
+                        .WithX(blackPositionIndex * KeySpacing + _blackKeyOffset);
+
+                    blackPositionIndex++;
+                    if (ProKeysUtilities.IsGapOnNextBlackKey(noteIndex))
+                    {
+                        blackPositionIndex++;
+                    }
+                }
+                else
+                {
+                    _highlights[i].transform.localPosition = _highlights[i].transform.localPosition
+                        .WithX(whitePositionIndex * KeySpacing + _whiteKeyOffset);
+                    whitePositionIndex++;
+
+                    _overlays[overlayIndex].transform.localPosition = _overlays[overlayIndex].transform.localPosition
+                        .WithX(overlayIndex * KeySpacing + _whiteKeyOffset);
+                    overlayIndex++;
+                }
+            }
+
+            ApplyWidth();
+        }
+
+        private void ApplyWidth()
+        {
+            float widthScale = WidthScale;
+            for (int i = 0; i < _highlights.Count; i++)
+            {
+                var s = _highlightBaseScales[i];
+                _highlights[i].transform.localScale = new Vector3(s.x * widthScale, s.y, s.z);
+            }
+            for (int i = 0; i < _overlays.Count; i++)
+            {
+                var s = _overlayBaseScales[i];
+                _overlays[i].transform.localScale = new Vector3(s.x * widthScale, s.y, s.z);
             }
         }
 
@@ -110,6 +192,7 @@ namespace YARG.Gameplay.Visuals
 
             var overlay = Instantiate(_keyOverlayPrefabBig, transform);
             overlay.transform.localPosition = new Vector3(index * KeySpacing + _whiteKeyOffset, 0f, 0f);
+            _overlays.Add(overlay);
 
             var material = overlay.GetComponentInChildren<MeshRenderer>().material;
             material.color = color.WithAlpha(0.05f);

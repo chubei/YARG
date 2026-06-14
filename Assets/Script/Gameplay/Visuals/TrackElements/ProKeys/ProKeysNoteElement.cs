@@ -106,6 +106,9 @@ namespace YARG.Gameplay.Visuals
         public void UpdateXPosition()
         {
             var t = transform;
+            // Note width is derived from the highway width (matches key width) so it scales with the
+            // all-keys layout instead of overlapping.
+            t.localScale = t.localScale.WithX(Player.NoteWidthScale);
             t.localPosition = t.localPosition
                 .WithX(Player.GetNoteX(NoteRef.Key));
         }

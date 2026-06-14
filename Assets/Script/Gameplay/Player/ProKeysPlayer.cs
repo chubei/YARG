@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
+using UnityEngine.InputSystem;
 using YARG.Core;
 using YARG.Core.Audio;
 using YARG.Core.Chart;
@@ -45,6 +46,8 @@ namespace YARG.Gameplay.Player
 
         public const int WHITE_KEY_VISIBLE_COUNT = 10;
         public const int TOTAL_KEY_COUNT = 25;
+        // White keys across the full 25-key board (used by all-keys alignment mode).
+        public const int WHITE_KEY_COUNT = 15;
 
         private const int SHIFT_INDICATOR_MEASURES_BEFORE = 4;
 
@@ -60,6 +63,9 @@ namespace YARG.Gameplay.Player
         public override bool ShouldUpdateInputsOnResume => true;
 
         public float RangeShiftOffset => _currentOffset;
+
+        // Note width derived from the highway width (matches key width) for all-keys alignment mode.
+        public float NoteWidthScale => _keysArray.WidthScale;
 
         [Header("Pro Keys Specific")]
         [SerializeField]
@@ -89,6 +95,13 @@ namespace YARG.Gameplay.Player
         private float _previousOffset;
         private float _currentOffset;
         private float _targetOffset;
+
+        // All-keys alignment state. Input statics ensure hotkeys are read once per frame across players.
+        private int _appliedAlignmentVersion = -1;
+        private bool _alignmentPushedOnce;
+        private HighwayCameraRendering _highwayRenderer;
+        private static int _lastAlignmentInputFrame = -1;
+        private static bool _wasAdjustingAlignment;
 
         private Tween _leftOutOfRangeTween => DOTween.Sequence(_leftOutOfRangeFlasher.material)
             .Append(_leftOutOfRangeFlasher.material.DOFade(1.0f, 0.05f))
@@ -158,11 +171,19 @@ namespace YARG.Gameplay.Player
             _leftOutOfRangeFlasher.material.color = new Color(flasherColor.r, flasherColor.g, flasherColor.b, 0.0f);
             _rightOutOfRangeFlasher.material.color = new Color(flasherColor.r, flasherColor.g, flasherColor.b, 0.0f);
 
-            if (_rangeShifts.Count > 0)
+            ProKeysAlignment.EnsureLoaded();
+            if (ProKeysAlignment.Enabled)
+            {
+                // All-keys mode: show every key frozen, position/size via the highway post-projection.
+                ReapplyAlignment();
+            }
+            else if (_rangeShifts.Count > 0)
             {
                 RangeShiftTo(_rangeShifts[0], 0);
                 _rangeShiftIndex++;
             }
+
+            _appliedAlignmentVersion = ProKeysAlignment.Version;
         }
 
         public override void ResetPracticeSection()
@@ -291,6 +312,13 @@ namespace YARG.Gameplay.Player
 
         private void ShowOutOfRangeFlasher(int key)
         {
+            // All keys are visible in alignment mode, so there's no out-of-range concept
+            // (and no active range shift to read).
+            if (ProKeysAlignment.Enabled)
+            {
+                return;
+            }
+
             var currentRange = _rangeShifts[_rangeShiftIndex-1];
 
             var (minimumKeyInRange, maximumKeyInRange) = currentRange.Key switch
@@ -341,8 +369,29 @@ namespace YARG.Gameplay.Player
         protected override void UpdateVisuals(double visualTime)
         {
             base.UpdateVisuals(visualTime);
-            UpdatePhrases(visualTime);
-            UpdateRange(visualTime);
+
+            HandleAlignmentInput();
+
+            if (_appliedAlignmentVersion != ProKeysAlignment.Version)
+            {
+                ReapplyAlignment();
+                _appliedAlignmentVersion = ProKeysAlignment.Version;
+            }
+
+            // Ensure the highway transform is pushed once during gameplay, when the camera is
+            // guaranteed registered (FinishInitialization may run before that).
+            if (ProKeysAlignment.Enabled && !_alignmentPushedOnce)
+            {
+                PushHighwayAlign(ProKeysAlignment.HScale, ProKeysAlignment.HOffset);
+                _alignmentPushedOnce = true;
+            }
+
+            // In all-keys mode the keyboard is frozen; skip range shifting and shift indicators.
+            if (!ProKeysAlignment.Enabled)
+            {
+                UpdatePhrases(visualTime);
+                UpdateRange(visualTime);
+            }
         }
 
         protected override void ResetVisuals()
@@ -435,6 +484,120 @@ namespace YARG.Gameplay.Player
             foreach (var bar in _chordBarPool.AllSpawned)
             {
                 (bar as ProKeysChordBarElement)?.UpdateXPosition();
+            }
+        }
+
+        // Re-lays out keys/overlay/notes for the current mode and pushes the highway's horizontal
+        // scale/offset to the renderer. The world keyboard stays at x=0; positioning is via the
+        // post-projection in all-keys mode.
+        private void ReapplyAlignment()
+        {
+            _keysArray.Relayout();
+            _trackOverlay.Relayout();
+
+            _isOffsetChanging = false;
+            _currentOffset = 0f;
+            _keysArray.transform.localPosition = _keysArray.transform.localPosition.WithX(0f);
+            _trackOverlay.transform.localPosition = _trackOverlay.transform.localPosition.WithX(0f);
+
+            foreach (var note in NotePool.AllSpawned)
+            {
+                (note as ProKeysNoteElement)?.UpdateXPosition();
+            }
+            foreach (var bar in _chordBarPool.AllSpawned)
+            {
+                (bar as ProKeysChordBarElement)?.UpdateXPosition();
+            }
+
+            if (ProKeysAlignment.Enabled)
+            {
+                PushHighwayAlign(ProKeysAlignment.HScale, ProKeysAlignment.HOffset);
+            }
+            else
+            {
+                PushHighwayAlign(1f, 0f);
+                // Resume range shifts from the start of the chart.
+                _rangeShiftIndex = 0;
+                _shiftIndicatorIndex = 0;
+            }
+        }
+
+        private void PushHighwayAlign(float scale, float offset)
+        {
+            // The base HighwayCameraRendering field isn't wired up (the renderer is a shared scene
+            // object), so resolve it at runtime and cache it.
+            if (_highwayRenderer == null)
+            {
+                _highwayRenderer = HighwayCameraRendering != null
+                    ? HighwayCameraRendering
+                    : FindAnyObjectByType<HighwayCameraRendering>();
+            }
+
+            if (_highwayRenderer != null)
+            {
+                _highwayRenderer.SetHighwayHorizontalAlign(HighwayIndex, scale, offset);
+            }
+        }
+
+        // Alignment tuning hotkeys, processed once per frame across all Pro Keys players.
+        //   F8        toggle all-keys mode       F9 / F10  highway narrower / wider
+        //   F11 / F12 slide highway L / R        Shift     fine adjustment
+        private void HandleAlignmentInput()
+        {
+            if (Time.frameCount == _lastAlignmentInputFrame)
+            {
+                return;
+            }
+            _lastAlignmentInputFrame = Time.frameCount;
+
+            var keyboard = Keyboard.current;
+            if (keyboard == null)
+            {
+                return;
+            }
+
+            ProKeysAlignment.EnsureLoaded();
+
+            if (keyboard.f8Key.wasPressedThisFrame)
+            {
+                ProKeysAlignment.Enabled = !ProKeysAlignment.Enabled;
+                ProKeysAlignment.Bump();
+                ProKeysAlignment.Save();
+                YargLogger.LogFormatInfo("Pro Keys all-keys mode: {0}", ProKeysAlignment.Enabled);
+            }
+
+            if (!ProKeysAlignment.Enabled)
+            {
+                _wasAdjustingAlignment = false;
+                return;
+            }
+
+            bool fine = keyboard.leftShiftKey.isPressed || keyboard.rightShiftKey.isPressed;
+            float dt = Time.unscaledDeltaTime;
+            float scaleRate = fine ? 0.15f : 0.6f;
+            float offsetRate = fine ? 0.1f : 0.4f;
+
+            bool adjusting = false;
+            if (keyboard.f9Key.isPressed)  { ProKeysAlignment.HScale -= scaleRate * dt; adjusting = true; }
+            if (keyboard.f10Key.isPressed) { ProKeysAlignment.HScale += scaleRate * dt; adjusting = true; }
+            if (keyboard.f11Key.isPressed) { ProKeysAlignment.HOffset -= offsetRate * dt; adjusting = true; }
+            if (keyboard.f12Key.isPressed) { ProKeysAlignment.HOffset += offsetRate * dt; adjusting = true; }
+
+            if (adjusting)
+            {
+                ProKeysAlignment.HScale = Mathf.Clamp(ProKeysAlignment.HScale,
+                    ProKeysAlignment.MIN_HSCALE, ProKeysAlignment.MAX_HSCALE);
+                ProKeysAlignment.HOffset = Mathf.Clamp(ProKeysAlignment.HOffset,
+                    ProKeysAlignment.MIN_HOFFSET, ProKeysAlignment.MAX_HOFFSET);
+                ProKeysAlignment.Bump();
+                _wasAdjustingAlignment = true;
+            }
+            else if (_wasAdjustingAlignment)
+            {
+                ProKeysAlignment.Save();
+                _wasAdjustingAlignment = false;
+                YargLogger.LogFormatInfo("Pro Keys alignment saved: hScale={0}, hOffset={1}",
+                    ProKeysAlignment.HScale, ProKeysAlignment.HOffset);
             }
         }
 
